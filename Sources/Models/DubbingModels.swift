@@ -39,6 +39,22 @@ struct DubSegment: Identifiable, Equatable {
     }
 }
 
+enum KhmerVoiceOption: String, CaseIterable, Identifiable {
+    case sreymom = "km-KH-SreymomNeural"
+    case piseth = "km-KH-PisethNeural"
+    case google = "google-km"
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .sreymom: return "ស្រីមុំ AI (សំឡេងស្រី)"
+        case .piseth: return "ពិសិដ្ឋ AI (សំឡេងប្រុស)"
+        case .google: return "Google Khmer (ស្តង់ដារ)"
+        }
+    }
+}
+
 enum SourceLanguage: String, CaseIterable, Identifiable {
     case auto = "auto"
     case english = "en-US"
@@ -105,7 +121,7 @@ enum DubbingStep: Equatable {
         case .translating(let done, let total):
             return "កំពុងបកប្រែភាសាខ្មែរ (\(done)/\(total) ឃ្លា)..."
         case .generatingVoice(let current, let total):
-            return "កំពុងបង្កើតសំឡេងខ្មែរ (\(current)/\(total))..."
+            return "កំពុងបង្កើតសំឡេងខ្មែរ AI (\(current)/\(total))..."
         case .mixingVideo:
             return "កំពុងបញ្ចូលសំឡេងខ្មែរទៅក្នុងវីដេអូ..."
         case .completed:

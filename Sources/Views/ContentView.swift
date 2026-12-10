@@ -67,6 +67,7 @@ struct ContentView: View {
     @State private var videoDuration: Double = 0
 
     @State private var selectedLanguage: SourceLanguage = .auto
+    @State private var selectedVoice: KhmerVoiceOption = .sreymom
     @State private var originalVolume: Double = 0.12
 
     @State private var segments: [DubSegment] = []
@@ -318,6 +319,21 @@ struct ContentView: View {
                 Picker("ភាសាដើម", selection: $selectedLanguage) {
                     ForEach(SourceLanguage.allCases) { lang in
                         Text(lang.displayName).tag(lang)
+                    }
+                }
+                .tint(glassAccent)
+            }
+
+            Divider().background(Color.white.opacity(0.6))
+
+            HStack {
+                Text("សំឡេងខ្មែរ (Khmer AI)")
+                    .font(.subheadline)
+                    .foregroundColor(inkSecondary)
+                Spacer()
+                Picker("សំឡេងខ្មែរ", selection: $selectedVoice) {
+                    ForEach(KhmerVoiceOption.allCases) { voice in
+                        Text(voice.displayName).tag(voice)
                     }
                 }
                 .tint(glassAccent)
@@ -583,7 +599,7 @@ struct ContentView: View {
     private func synthesizeAndMix(videoURL: URL) async throws {
         for index in segments.indices {
             step = .generatingVoice(current: index + 1, total: segments.count)
-            let ttsURL = try await KhmerTTSService.synthesize(text: segments[index].khmerText)
+            let ttsURL = try await KhmerTTSService.synthesize(text: segments[index].khmerText, voice: selectedVoice)
             segments[index].audioURL = ttsURL
         }
 

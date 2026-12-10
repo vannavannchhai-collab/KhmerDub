@@ -12,20 +12,19 @@ enum TranscriptionError: LocalizedError {
         case .permissionDenied:
             return "សូមអនុញ្ញាតការប្រើប្រាស់ Speech Recognition នៅក្នុង Settings"
         case .recognizerUnavailable(let lang):
-            return "មិនអាចប្រើ Speech Recognition សម្រាប់ភាសា \(lang) បានទេ។ សូមសាកល្បងបញ្ចូល Groq ឬ Gemini API Key ក្នុង Settings"
+            return "មិនអាចប្រើ Speech Recognition សម្រាប់ភាសា \(lang) បានទេ។"
         case .apiError(let msg):
             return "កំហុសក្នុងការស្តាប់សំឡេង៖ \(msg)"
         case .emptyResult:
-            return "រកមិនឃើញពាក្យនិយាយនៅក្នុងវីដេអូនេះទេ (សូមជ្រើសរើសភាសាដើមឱ្យត្រូវ ឬប្រើ Groq/Gemini Key សម្រាប់វីដេអូមានភ្លេង)"
+            return "រកមិនឃើញពាក្យនិយាយនៅក្នុងវីដេអូនេះទេ (សូមពិនិត្យថាភាសាដើមត្រឹមត្រូវ)"
         }
     }
 }
 
 final class TranscriptionService {
-    /// Transcribes the entire audio across all minutes by splitting into chunks:
-    /// - Groq Whisper (180s chunks): best accuracy for any language & noisy/music audio
-    /// - Gemini Audio (120s chunks): if Gemini key is provided without Groq key
-    /// - Apple SFSpeechRecognizer (15s chunks): zero-key fallback
+    /// Free-first transcription across all minutes of a video:
+    /// - Zero-Key Free Mode: On-device Apple SFSpeechRecognizer (30s chunks, no server rate limit)
+    /// - Optional AI Mode: Groq Whisper or Gemini Audio if user added keys in Settings
     static func transcribe(
         audioURL: URL,
         language: SourceLanguage,
@@ -42,7 +41,15 @@ final class TranscriptionService {
         } else if !cleanGemini.isEmpty {
             chunkLength = 120.0
         } else {
-            chunkLength = 15.0
+            chunkLength = 30.0
+            let authStatus = await withCheckedContinuation { continuation in
+                SFSpeechRecognizer.requestAuthorization { status in
+                    continuation.resume(returning: status)
+                }
+            }
+            guard authStatus == .authorized else {
+                throw TranscriptionError.permissionDenied
+            }
         }
 
         let chunks = try await AudioExtractor.splitAudioIntoChunks(audioURL: audioURL, chunkSeconds: chunkLength)
@@ -70,11 +77,13 @@ final class TranscriptionService {
                     timeOffset: chunk.startOffset
                 )) ?? []
             } else {
-                chunkSegments = (try? await transcribeWithAppleSpeech(
+                chunkSegments = await transcribeAppleChunkWithRetry(
                     audioURL: chunk.url,
                     language: language,
                     timeOffset: chunk.startOffset
-                )) ?? []
+                )
+                // Brief cooldown between chunks to avoid Apple Speech throttling
+                try? await Task.sleep(nanoseconds: 350_000_000)
             }
 
             allSegments.append(contentsOf: chunkSegments)
@@ -85,6 +94,25 @@ final class TranscriptionService {
         }
 
         return allSegments.sorted { $0.startTime < $1.startTime }
+    }
+
+    private static func transcribeAppleChunkWithRetry(
+        audioURL: URL,
+        language: SourceLanguage,
+        timeOffset: Double
+    ) async -> [DubSegment] {
+        for attempt in 0..<2 {
+            if let segs = try? await transcribeWithAppleSpeech(
+                audioURL: audioURL,
+                language: language,
+                timeOffset: timeOffset,
+                preferOnDevice: attempt == 0
+            ), !segs.isEmpty {
+                return segs
+            }
+            try? await Task.sleep(nanoseconds: 400_000_000)
+        }
+        return []
     }
 
     // MARK: - Groq Whisper
@@ -163,7 +191,7 @@ final class TranscriptionService {
         return []
     }
 
-    // MARK: - Gemini Audio (Works on any language + music/cartoon audio)
+    // MARK: - Gemini Audio
     private static func transcribeWithGeminiAudio(
         audioURL: URL,
         apiKey: String,
@@ -231,22 +259,13 @@ final class TranscriptionService {
             .filter { !$0.originalText.isEmpty }
     }
 
-    // MARK: - Apple SFSpeechRecognizer (15s chunks + dictation hint + partial fallback)
+    // MARK: - Apple SFSpeechRecognizer (On-Device First + Server Fallback)
     private static func transcribeWithAppleSpeech(
         audioURL: URL,
         language: SourceLanguage,
-        timeOffset: Double
+        timeOffset: Double,
+        preferOnDevice: Bool
     ) async throws -> [DubSegment] {
-        let authStatus = await withCheckedContinuation { continuation in
-            SFSpeechRecognizer.requestAuthorization { status in
-                continuation.resume(returning: status)
-            }
-        }
-
-        guard authStatus == .authorized else {
-            throw TranscriptionError.permissionDenied
-        }
-
         let localeID = (language == .auto) ? "en-US" : language.rawValue
         let locale = Locale(identifier: localeID)
         guard let recognizer = SFSpeechRecognizer(locale: locale), recognizer.isAvailable else {
@@ -257,6 +276,9 @@ final class TranscriptionService {
         request.shouldReportPartialResults = true
         request.taskHint = .dictation
         request.addsPunctuation = true
+        if preferOnDevice && recognizer.supportsOnDeviceRecognition {
+            request.requiresOnDeviceRecognition = true
+        }
 
         let result: SFSpeechRecognitionResult? = try await withCheckedThrowingContinuation { continuation in
             var resumed = false
