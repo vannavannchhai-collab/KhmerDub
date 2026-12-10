@@ -12,27 +12,38 @@ enum TranscriptionError: LocalizedError {
         case .permissionDenied:
             return "សូមអនុញ្ញាតការប្រើប្រាស់ Speech Recognition នៅក្នុង Settings"
         case .recognizerUnavailable(let lang):
-            return "មិនអាចប្រើ Speech Recognition សម្រាប់ភាសា \(lang) បានទេ។ សូមសាកល្បងបញ្ចូល Groq API Key ក្នុង Settings ដើម្បីស្គាល់គ្រប់ភាសា"
+            return "មិនអាចប្រើ Speech Recognition សម្រាប់ភាសា \(lang) បានទេ។ សូមសាកល្បងបញ្ចូល Groq ឬ Gemini API Key ក្នុង Settings"
         case .apiError(let msg):
             return "កំហុសក្នុងការស្តាប់សំឡេង៖ \(msg)"
         case .emptyResult:
-            return "រកមិនឃើញពាក្យនិយាយនៅក្នុងវីដេអូនេះទេ"
+            return "រកមិនឃើញពាក្យនិយាយនៅក្នុងវីដេអូនេះទេ (សូមជ្រើសរើសភាសាដើមឱ្យត្រូវ ឬប្រើ Groq/Gemini Key សម្រាប់វីដេអូមានភ្លេង)"
         }
     }
 }
 
 final class TranscriptionService {
-    /// Transcribes the entire audio across all minutes by splitting into chunks
-    /// (180s chunks for Groq Whisper; 45s chunks for Apple SFSpeechRecognizer to bypass its 60s limit).
+    /// Transcribes the entire audio across all minutes by splitting into chunks:
+    /// - Groq Whisper (180s chunks): best accuracy for any language & noisy/music audio
+    /// - Gemini Audio (120s chunks): if Gemini key is provided without Groq key
+    /// - Apple SFSpeechRecognizer (15s chunks): zero-key fallback
     static func transcribe(
         audioURL: URL,
         language: SourceLanguage,
         groqAPIKey: String,
+        geminiAPIKey: String = "",
         onProgress: ((Int, Int) -> Void)? = nil
     ) async throws -> [DubSegment] {
-        let cleanKey = groqAPIKey.trimmingCharacters(in: .whitespacesAndNewlines)
-        let useGroq = !cleanKey.isEmpty
-        let chunkLength: Double = useGroq ? 180.0 : 45.0
+        let cleanGroq = groqAPIKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanGemini = geminiAPIKey.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        let chunkLength: Double
+        if !cleanGroq.isEmpty {
+            chunkLength = 180.0
+        } else if !cleanGemini.isEmpty {
+            chunkLength = 120.0
+        } else {
+            chunkLength = 15.0
+        }
 
         let chunks = try await AudioExtractor.splitAudioIntoChunks(audioURL: audioURL, chunkSeconds: chunkLength)
         guard !chunks.isEmpty else {
@@ -45,11 +56,17 @@ final class TranscriptionService {
             onProgress?(idx + 1, chunks.count)
 
             let chunkSegments: [DubSegment]
-            if useGroq {
+            if !cleanGroq.isEmpty {
                 chunkSegments = (try? await transcribeWithGroqWhisper(
                     audioURL: chunk.url,
                     language: language,
-                    apiKey: cleanKey,
+                    apiKey: cleanGroq,
+                    timeOffset: chunk.startOffset
+                )) ?? []
+            } else if !cleanGemini.isEmpty {
+                chunkSegments = (try? await transcribeWithGeminiAudio(
+                    audioURL: chunk.url,
+                    apiKey: cleanGemini,
                     timeOffset: chunk.startOffset
                 )) ?? []
             } else {
@@ -63,22 +80,8 @@ final class TranscriptionService {
             allSegments.append(contentsOf: chunkSegments)
         }
 
-        // If every chunk failed with an error on Apple Speech, surface a clear check
         if allSegments.isEmpty {
-            if useGroq {
-                return try await transcribeWithGroqWhisper(
-                    audioURL: chunks[0].url,
-                    language: language,
-                    apiKey: cleanKey,
-                    timeOffset: 0
-                )
-            } else {
-                return try await transcribeWithAppleSpeech(
-                    audioURL: chunks[0].url,
-                    language: language,
-                    timeOffset: 0
-                )
-            }
+            throw TranscriptionError.emptyResult
         }
 
         return allSegments.sorted { $0.startTime < $1.startTime }
@@ -125,11 +128,8 @@ final class TranscriptionService {
         request.httpBody = body
 
         let (data, response) = try await URLSession.shared.data(for: request)
-        guard let http = response as? HTTPURLResponse else {
-            throw TranscriptionError.apiError("Invalid server response")
-        }
-        guard (200...299).contains(http.statusCode) else {
-            let errText = String(data: data, encoding: .utf8) ?? "HTTP \(http.statusCode)"
+        guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+            let errText = String(data: data, encoding: .utf8) ?? "HTTP error"
             throw TranscriptionError.apiError(errText)
         }
 
@@ -145,7 +145,7 @@ final class TranscriptionService {
 
         let decoded = try JSONDecoder().decode(WhisperResponse.self, from: data)
         if let segments = decoded.segments, !segments.isEmpty {
-            let mapped = segments
+            return segments
                 .map {
                     DubSegment(
                         startTime: timeOffset + max(0, $0.start),
@@ -154,19 +154,84 @@ final class TranscriptionService {
                     )
                 }
                 .filter { !$0.originalText.isEmpty }
-            if !mapped.isEmpty {
-                return mapped
-            }
         }
 
         if let fullText = decoded.text?.trimmingCharacters(in: .whitespacesAndNewlines), !fullText.isEmpty {
             return [DubSegment(startTime: timeOffset, endTime: timeOffset + 5.0, originalText: fullText)]
         }
 
-        throw TranscriptionError.emptyResult
+        return []
     }
 
-    // MARK: - Apple SFSpeechRecognizer (Chunked 45s to support unlimited video length)
+    // MARK: - Gemini Audio (Works on any language + music/cartoon audio)
+    private static func transcribeWithGeminiAudio(
+        audioURL: URL,
+        apiKey: String,
+        timeOffset: Double
+    ) async throws -> [DubSegment] {
+        let url = URL(string: "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key=\(apiKey)")!
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.timeoutInterval = 120
+
+        let audioB64 = try Data(contentsOf: audioURL).base64EncodedString()
+        let prompt = """
+        Listen carefully to all spoken dialogue in this audio clip (even if there is background music or sound effects).
+        Transcribe every spoken sentence with start and end timestamps in seconds relative to the start of this clip.
+        Return ONLY a valid JSON array of objects: [{"start": 0.0, "end": 3.5, "text": "spoken words"}].
+        If there is no speech, return [].
+        """
+
+        let payload: [String: Any] = [
+            "contents": [
+                [
+                    "parts": [
+                        ["inlineData": ["mimeType": "audio/mp4", "data": audioB64]],
+                        ["text": prompt]
+                    ]
+                ]
+            ],
+            "generationConfig": [
+                "temperature": 0.1,
+                "responseMimeType": "application/json"
+            ]
+        ]
+        request.httpBody = try JSONSerialization.data(withJSONObject: payload)
+
+        let (data, response) = try await URLSession.shared.data(for: request)
+        guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+            throw TranscriptionError.apiError("Gemini audio error")
+        }
+
+        struct GeminiSeg: Decodable {
+            let start: Double
+            let end: Double
+            let text: String
+        }
+
+        guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let candidates = root["candidates"] as? [[String: Any]],
+              let content = candidates.first?["content"] as? [String: Any],
+              let parts = content["parts"] as? [[String: Any]],
+              let text = parts.first?["text"] as? String,
+              let jsonData = text.data(using: .utf8),
+              let decoded = try? JSONDecoder().decode([GeminiSeg].self, from: jsonData) else {
+            return []
+        }
+
+        return decoded
+            .map {
+                DubSegment(
+                    startTime: timeOffset + max(0, $0.start),
+                    endTime: timeOffset + max($0.start + 0.5, $0.end),
+                    originalText: $0.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                )
+            }
+            .filter { !$0.originalText.isEmpty }
+    }
+
+    // MARK: - Apple SFSpeechRecognizer (15s chunks + dictation hint + partial fallback)
     private static func transcribeWithAppleSpeech(
         audioURL: URL,
         language: SourceLanguage,
@@ -189,29 +254,41 @@ final class TranscriptionService {
         }
 
         let request = SFSpeechURLRecognitionRequest(url: audioURL)
-        request.shouldReportPartialResults = false
+        request.shouldReportPartialResults = true
+        request.taskHint = .dictation
         request.addsPunctuation = true
 
-        let result: SFSpeechRecognitionResult = try await withCheckedThrowingContinuation { continuation in
+        let result: SFSpeechRecognitionResult? = try await withCheckedThrowingContinuation { continuation in
             var resumed = false
+            var latestPartial: SFSpeechRecognitionResult?
+
             recognizer.recognitionTask(with: request) { result, error in
                 if resumed { return }
+                if let result = result {
+                    latestPartial = result
+                    if result.isFinal {
+                        resumed = true
+                        continuation.resume(returning: result)
+                        return
+                    }
+                }
                 if let error = error {
                     resumed = true
-                    continuation.resume(throwing: TranscriptionError.apiError(error.localizedDescription))
-                    return
-                }
-                if let result = result, result.isFinal {
-                    resumed = true
-                    continuation.resume(returning: result)
+                    if let partial = latestPartial, !partial.bestTranscription.formattedString.isEmpty {
+                        continuation.resume(returning: partial)
+                    } else {
+                        continuation.resume(throwing: TranscriptionError.apiError(error.localizedDescription))
+                    }
                 }
             }
         }
 
+        guard let result else { return [] }
+
         let sfSegments = result.bestTranscription.segments
         guard !sfSegments.isEmpty else {
             let text = result.bestTranscription.formattedString.trimmingCharacters(in: .whitespacesAndNewlines)
-            if text.isEmpty { throw TranscriptionError.emptyResult }
+            if text.isEmpty { return [] }
             return [DubSegment(startTime: timeOffset, endTime: timeOffset + 5.0, originalText: text)]
         }
 
@@ -224,7 +301,7 @@ final class TranscriptionService {
             let gap = seg.timestamp - prevEnd
             let elapsed = (seg.timestamp + seg.duration) - chunkStart
 
-            if !currentWords.isEmpty && (gap > 0.65 || elapsed > 5.5 || currentWords.count >= 14) {
+            if !currentWords.isEmpty && (gap > 0.65 || elapsed > 5.0 || currentWords.count >= 12) {
                 grouped.append(
                     DubSegment(
                         startTime: timeOffset + chunkStart,

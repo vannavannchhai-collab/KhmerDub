@@ -205,12 +205,12 @@ struct ContentView: View {
                     .font(.headline)
                     .foregroundColor(inkPrimary)
                 HStack(spacing: 6) {
-                    Text(groqAPIKey.isEmpty ? "Free Mode" : "AI Pro Mode")
+                    Text((groqAPIKey.isEmpty && geminiAPIKey.isEmpty) ? "Free Mode" : "AI Pro Mode")
                         .font(.caption2.bold())
                         .padding(.horizontal, 8)
                         .padding(.vertical, 3)
-                        .background(groqAPIKey.isEmpty ? glassAccent.opacity(0.15) : Color.green.opacity(0.2))
-                        .foregroundColor(groqAPIKey.isEmpty ? glassAccent : Color(red: 0.05, green: 0.5, blue: 0.22))
+                        .background((groqAPIKey.isEmpty && geminiAPIKey.isEmpty) ? glassAccent.opacity(0.15) : Color.green.opacity(0.2))
+                        .foregroundColor((groqAPIKey.isEmpty && geminiAPIKey.isEmpty) ? glassAccent : Color(red: 0.05, green: 0.5, blue: 0.22))
                         .clipShape(Capsule())
 
                     Text("Unlimited Devices")
@@ -543,7 +543,8 @@ struct ContentView: View {
             let rawSegments = try await TranscriptionService.transcribe(
                 audioURL: audioURL,
                 language: selectedLanguage,
-                groqAPIKey: groqAPIKey
+                groqAPIKey: groqAPIKey,
+                geminiAPIKey: geminiAPIKey
             ) { chunk, total in
                 Task { @MainActor in
                     step = .transcribing(chunk: chunk, total: total)
