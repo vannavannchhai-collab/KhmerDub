@@ -22,14 +22,14 @@ final class KhmerTTSService {
 
     /// Synthesizes Khmer speech using Edge Neural AI Voices (Sreymom / Piseth) like SomlengAI,
     /// with automatic fallback to Google Free Khmer TTS if needed.
-    static func synthesize(text: String, voice: KhmerVoiceOption = .sreymom) async throws -> URL {
+    static func synthesize(text: String, voice: KhmerVoiceOption = .sreymom, speechSpeed: Double = 1.0) async throws -> URL {
         let cleaned = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleaned.isEmpty else {
             throw KhmerTTSError.emptyText
         }
 
         if voice != .google {
-            if let neuralURL = try? await synthesizeWithEdgeNeural(text: cleaned, voiceName: voice.rawValue) {
+            if let neuralURL = try? await synthesizeWithEdgeNeural(text: cleaned, voiceName: voice.rawValue, speechSpeed: speechSpeed) {
                 return neuralURL
             }
         }
@@ -49,7 +49,7 @@ final class KhmerTTSService {
     }
 
     // MARK: - Microsoft Edge Neural Khmer TTS (km-KH-SreymomNeural / km-KH-PisethNeural)
-    private static func synthesizeWithEdgeNeural(text: String, voiceName: String) async throws -> URL {
+    private static func synthesizeWithEdgeNeural(text: String, voiceName: String, speechSpeed: Double) async throws -> URL {
         let requestID = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
         let secMSGEC = generateSecMSGEC()
         let urlString = "wss://speech.platform.bing.com/consumer/speech/synthesize/readaloud/edge/v1?TrustedClientToken=\(trustedClientToken)&Sec-MS-GEC=\(secMSGEC)&Sec-MS-GEC-Version=\(secMSGECVersion)&ConnectionId=\(requestID)"
@@ -76,7 +76,9 @@ final class KhmerTTSService {
         try await wsTask.send(.string(configMessage))
 
         let escapedText = xmlEscape(text)
-        let ssml = "<speak version='1.0' xmlns='http://www.w3.org/2001/10/synthesis' xml:lang='km-KH'><voice name='\(voiceName)'><prosody pitch='+0Hz' rate='+0%' volume='+0%'>\(escapedText)</prosody></voice></speak>"
+        let ratePct = Int(round((speechSpeed - 1.0) * 100))
+        let rateStr = ratePct >= 0 ? "+\(ratePct)%" : "\(ratePct)%"
+        let ssml = "<speak version='1.0' xmlns='http://www.w3.org/2001/10/synthesis' xml:lang='km-KH'><voice name='\(voiceName)'><prosody pitch='+0Hz' rate='\(rateStr)' volume='+0%'>\(escapedText)</prosody></voice></speak>"
         let ssmlMessage = "X-RequestId:\(requestID)\r\nContent-Type:application/ssml+xml\r\nX-Timestamp:\(timestamp)Z\r\nPath:ssml\r\n\r\n\(ssml)"
         try await wsTask.send(.string(ssmlMessage))
 

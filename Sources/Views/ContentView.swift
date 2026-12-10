@@ -69,6 +69,7 @@ struct ContentView: View {
     @State private var selectedLanguage: SourceLanguage = .auto
     @State private var selectedVoice: KhmerVoiceOption = .sreymom
     @State private var originalVolume: Double = 0.12
+    @State private var speechSpeed: Double = 1.05
 
     @State private var segments: [DubSegment] = []
     @State private var step: DubbingStep = .idle
@@ -357,6 +358,25 @@ struct ContentView: View {
                     .font(.caption2)
                     .foregroundColor(inkSecondary)
             }
+
+            Divider().background(Color.white.opacity(0.6))
+
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    Text("ល្បឿនសំឡេងខ្មែរ (Voice Speed)")
+                        .font(.subheadline)
+                        .foregroundColor(inkSecondary)
+                    Spacer()
+                    Text(String(format: "%.2fx", speechSpeed))
+                        .font(.subheadline.monospacedDigit().bold())
+                        .foregroundColor(glassAccent)
+                }
+                Slider(value: $speechSpeed, in: 0.8...1.5, step: 0.05)
+                    .tint(glassAccent)
+                Text("1.00x = ធម្មតា • 1.10x–1.30x = និយាយលឿនសមតាមវីដេអូ")
+                    .font(.caption2)
+                    .foregroundColor(inkSecondary)
+            }
         }
         .padding(14)
         .glassCard(cornerRadius: 20)
@@ -599,7 +619,7 @@ struct ContentView: View {
     private func synthesizeAndMix(videoURL: URL) async throws {
         for index in segments.indices {
             step = .generatingVoice(current: index + 1, total: segments.count)
-            let ttsURL = try await KhmerTTSService.synthesize(text: segments[index].khmerText, voice: selectedVoice)
+            let ttsURL = try await KhmerTTSService.synthesize(text: segments[index].khmerText, voice: selectedVoice, speechSpeed: speechSpeed)
             segments[index].audioURL = ttsURL
         }
 
