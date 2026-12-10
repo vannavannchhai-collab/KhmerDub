@@ -539,19 +539,27 @@ struct ContentView: View {
             step = .extractingAudio
             let audioURL = try await AudioExtractor.extractAudio(from: videoURL)
 
-            step = .transcribing
+            step = .transcribing(chunk: 1, total: 1)
             let rawSegments = try await TranscriptionService.transcribe(
                 audioURL: audioURL,
                 language: selectedLanguage,
                 groqAPIKey: groqAPIKey
-            )
+            ) { chunk, total in
+                Task { @MainActor in
+                    step = .transcribing(chunk: chunk, total: total)
+                }
+            }
 
-            step = .translating
+            step = .translating(done: 0, total: rawSegments.count)
             let translatedSegments = try await TranslationService.translateSegments(
                 rawSegments,
                 sourceLanguage: selectedLanguage,
                 geminiAPIKey: geminiAPIKey
-            )
+            ) { done, total in
+                Task { @MainActor in
+                    step = .translating(done: done, total: total)
+                }
+            }
             segments = translatedSegments
 
             try await synthesizeAndMix(videoURL: videoURL)

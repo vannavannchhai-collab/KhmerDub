@@ -87,8 +87,8 @@ enum SourceLanguage: String, CaseIterable, Identifiable {
 enum DubbingStep: Equatable {
     case idle
     case extractingAudio
-    case transcribing
-    case translating
+    case transcribing(chunk: Int, total: Int)
+    case translating(done: Int, total: Int)
     case generatingVoice(current: Int, total: Int)
     case mixingVideo
     case completed
@@ -100,10 +100,10 @@ enum DubbingStep: Equatable {
             return "រួចរាល់សម្រាប់ចាប់ផ្តើម"
         case .extractingAudio:
             return "កំពុងទាញយកសំឡេងពីវីដេអូ..."
-        case .transcribing:
-            return "កំពុងស្តាប់ និងបំប្លែងសំឡេងទៅជាអក្សរ..."
-        case .translating:
-            return "កំពុងបកប្រែអត្ថបទទៅជាភាសាខ្មែរ..."
+        case .transcribing(let chunk, let total):
+            return "កំពុងស្តាប់សំឡេងវគ្គទី \(chunk)/\(total)..."
+        case .translating(let done, let total):
+            return "កំពុងបកប្រែភាសាខ្មែរ (\(done)/\(total) ឃ្លា)..."
         case .generatingVoice(let current, let total):
             return "កំពុងបង្កើតសំឡេងខ្មែរ (\(current)/\(total))..."
         case .mixingVideo:

@@ -12,36 +12,49 @@ enum TranslationError: LocalizedError {
 }
 
 final class TranslationService {
-    /// Translates segments into natural Khmer.
-    /// Uses Gemini API if key is provided, otherwise uses free Google Translate endpoint (no API key needed).
+    /// Translates all segments into Khmer using batched Gemini API (20 per batch)
+    /// or rate-limit-safe Google Free Translate with automatic retries.
     static func translateSegments(
         _ segments: [DubSegment],
         sourceLanguage: SourceLanguage,
-        geminiAPIKey: String
+        geminiAPIKey: String,
+        onProgress: ((Int, Int) -> Void)? = nil
     ) async throws -> [DubSegment] {
         let cleanGeminiKey = geminiAPIKey.trimmingCharacters(in: .whitespacesAndNewlines)
         var updated = segments
+        let batchSize = 20
 
-        if !cleanGeminiKey.isEmpty {
-            if let batchTranslated = try? await translateBatchWithGemini(segments: segments, apiKey: cleanGeminiKey),
-               batchTranslated.count == segments.count {
-                for i in updated.indices {
-                    updated[i].khmerText = batchTranslated[i]
-                }
-                return updated
+        var start = 0
+        while start < updated.count {
+            let end = min(start + batchSize, updated.count)
+            let slice = Array(updated[start..<end])
+            onProgress?(end, updated.count)
+
+            var translatedSlice: [String]?
+            if !cleanGeminiKey.isEmpty {
+                translatedSlice = try? await translateBatchWithGemini(segments: slice, apiKey: cleanGeminiKey)
             }
+
+            if let valid = translatedSlice, valid.count == slice.count {
+                for offset in slice.indices {
+                    updated[start + offset].khmerText = valid[offset]
+                }
+            } else {
+                for offset in slice.indices {
+                    let text = slice[offset].originalText
+                    let translated = (try? await translateWithGoogleFree(text: text, sourceLang: sourceLanguage.shortCode)) ?? text
+                    updated[start + offset].khmerText = translated
+                    try? await Task.sleep(nanoseconds: 80_000_000)
+                }
+            }
+
+            start = end
         }
 
-        // Free Google Translate fallback (segment by segment)
-        for i in updated.indices {
-            let text = updated[i].originalText
-            let translated = try await translateWithGoogleFree(text: text, sourceLang: sourceLanguage.shortCode)
-            updated[i].khmerText = translated
-        }
         return updated
     }
 
-    // MARK: - Free Google Translate (Zero API Key)
+    // MARK: - Free Google Translate with Retry
     private static func translateWithGoogleFree(text: String, sourceLang: String) async throws -> String {
         var components = URLComponents(string: "https://translate.googleapis.com/translate_a/single")!
         components.queryItems = [
@@ -56,31 +69,47 @@ final class TranslationService {
             throw TranslationError.failed("Invalid URL")
         }
 
-        var request = URLRequest(url: url)
-        request.setValue("Mozilla/5.0", forHTTPHeaderField: "User-Agent")
-        request.timeoutInterval = 30
+        for attempt in 0..<2 {
+            var request = URLRequest(url: url)
+            request.setValue("Mozilla/5.0", forHTTPHeaderField: "User-Agent")
+            request.timeoutInterval = 30
 
-        let (data, response) = try await URLSession.shared.data(for: request)
-        guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
-            throw TranslationError.failed("Google Translate HTTP error")
-        }
+            do {
+                let (data, response) = try await URLSession.shared.data(for: request)
+                guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+                    if attempt == 0 {
+                        try? await Task.sleep(nanoseconds: 400_000_000)
+                        continue
+                    }
+                    throw TranslationError.failed("Google Translate HTTP error")
+                }
 
-        guard let json = try JSONSerialization.jsonObject(with: data) as? [Any],
-              let sentences = json.first as? [Any] else {
-            throw TranslationError.failed("Unexpected translation format")
-        }
+                guard let json = try JSONSerialization.jsonObject(with: data) as? [Any],
+                      let sentences = json.first as? [Any] else {
+                    throw TranslationError.failed("Unexpected translation format")
+                }
 
-        var result = ""
-        for item in sentences {
-            if let pair = item as? [Any], let translatedPart = pair.first as? String {
-                result += translatedPart
+                var result = ""
+                for item in sentences {
+                    if let pair = item as? [Any], let translatedPart = pair.first as? String {
+                        result += translatedPart
+                    }
+                }
+                let trimmed = result.trimmingCharacters(in: .whitespacesAndNewlines)
+                return trimmed.isEmpty ? text : trimmed
+            } catch {
+                if attempt == 0 {
+                    try? await Task.sleep(nanoseconds: 400_000_000)
+                    continue
+                }
+                throw error
             }
         }
-        let trimmed = result.trimmingCharacters(in: .whitespacesAndNewlines)
-        return trimmed.isEmpty ? text : trimmed
+
+        return text
     }
 
-    // MARK: - Gemini API (Natural Conversational Khmer Dubbing)
+    // MARK: - Gemini API (20-line batches)
     private static func translateBatchWithGemini(segments: [DubSegment], apiKey: String) async throws -> [String] {
         let url = URL(string: "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key=\(apiKey)")!
         var request = URLRequest(url: url)

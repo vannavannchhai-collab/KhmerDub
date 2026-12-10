@@ -22,26 +22,74 @@ enum TranscriptionError: LocalizedError {
 }
 
 final class TranscriptionService {
-    /// Transcribes audio using Groq Whisper (auto-detects any language) if API key is provided,
-    /// otherwise falls back to Apple SFSpeechRecognizer.
+    /// Transcribes the entire audio across all minutes by splitting into chunks
+    /// (180s chunks for Groq Whisper; 45s chunks for Apple SFSpeechRecognizer to bypass its 60s limit).
     static func transcribe(
         audioURL: URL,
         language: SourceLanguage,
-        groqAPIKey: String
+        groqAPIKey: String,
+        onProgress: ((Int, Int) -> Void)? = nil
     ) async throws -> [DubSegment] {
         let cleanKey = groqAPIKey.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !cleanKey.isEmpty {
-            return try await transcribeWithGroqWhisper(audioURL: audioURL, language: language, apiKey: cleanKey)
-        } else {
-            return try await transcribeWithAppleSpeech(audioURL: audioURL, language: language)
+        let useGroq = !cleanKey.isEmpty
+        let chunkLength: Double = useGroq ? 180.0 : 45.0
+
+        let chunks = try await AudioExtractor.splitAudioIntoChunks(audioURL: audioURL, chunkSeconds: chunkLength)
+        guard !chunks.isEmpty else {
+            throw TranscriptionError.emptyResult
         }
+
+        var allSegments: [DubSegment] = []
+
+        for (idx, chunk) in chunks.enumerated() {
+            onProgress?(idx + 1, chunks.count)
+
+            let chunkSegments: [DubSegment]
+            if useGroq {
+                chunkSegments = (try? await transcribeWithGroqWhisper(
+                    audioURL: chunk.url,
+                    language: language,
+                    apiKey: cleanKey,
+                    timeOffset: chunk.startOffset
+                )) ?? []
+            } else {
+                chunkSegments = (try? await transcribeWithAppleSpeech(
+                    audioURL: chunk.url,
+                    language: language,
+                    timeOffset: chunk.startOffset
+                )) ?? []
+            }
+
+            allSegments.append(contentsOf: chunkSegments)
+        }
+
+        // If every chunk failed with an error on Apple Speech, surface a clear check
+        if allSegments.isEmpty {
+            if useGroq {
+                return try await transcribeWithGroqWhisper(
+                    audioURL: chunks[0].url,
+                    language: language,
+                    apiKey: cleanKey,
+                    timeOffset: 0
+                )
+            } else {
+                return try await transcribeWithAppleSpeech(
+                    audioURL: chunks[0].url,
+                    language: language,
+                    timeOffset: 0
+                )
+            }
+        }
+
+        return allSegments.sorted { $0.startTime < $1.startTime }
     }
 
-    // MARK: - Groq Whisper (Auto-detect any language + accurate timestamps)
+    // MARK: - Groq Whisper
     private static func transcribeWithGroqWhisper(
         audioURL: URL,
         language: SourceLanguage,
-        apiKey: String
+        apiKey: String,
+        timeOffset: Double
     ) async throws -> [DubSegment] {
         let url = URL(string: "https://api.groq.com/openai/v1/audio/transcriptions")!
         let boundary = "Boundary-\(UUID().uuidString)"
@@ -62,6 +110,7 @@ final class TranscriptionService {
 
         appendField("model", "whisper-large-v3-turbo")
         appendField("response_format", "verbose_json")
+        appendField("temperature", "0")
         if language != .auto {
             appendField("language", language.shortCode.components(separatedBy: "-").first ?? "en")
         }
@@ -99,8 +148,8 @@ final class TranscriptionService {
             let mapped = segments
                 .map {
                     DubSegment(
-                        startTime: max(0, $0.start),
-                        endTime: max($0.start + 0.5, $0.end),
+                        startTime: timeOffset + max(0, $0.start),
+                        endTime: timeOffset + max($0.start + 0.5, $0.end),
                         originalText: $0.text.trimmingCharacters(in: .whitespacesAndNewlines)
                     )
                 }
@@ -111,16 +160,17 @@ final class TranscriptionService {
         }
 
         if let fullText = decoded.text?.trimmingCharacters(in: .whitespacesAndNewlines), !fullText.isEmpty {
-            return [DubSegment(startTime: 0, endTime: 5.0, originalText: fullText)]
+            return [DubSegment(startTime: timeOffset, endTime: timeOffset + 5.0, originalText: fullText)]
         }
 
         throw TranscriptionError.emptyResult
     }
 
-    // MARK: - Apple On-Device / Built-in SFSpeechRecognizer (Zero API Key)
+    // MARK: - Apple SFSpeechRecognizer (Chunked 45s to support unlimited video length)
     private static func transcribeWithAppleSpeech(
         audioURL: URL,
-        language: SourceLanguage
+        language: SourceLanguage,
+        timeOffset: Double
     ) async throws -> [DubSegment] {
         let authStatus = await withCheckedContinuation { continuation in
             SFSpeechRecognizer.requestAuthorization { status in
@@ -162,10 +212,9 @@ final class TranscriptionService {
         guard !sfSegments.isEmpty else {
             let text = result.bestTranscription.formattedString.trimmingCharacters(in: .whitespacesAndNewlines)
             if text.isEmpty { throw TranscriptionError.emptyResult }
-            return [DubSegment(startTime: 0, endTime: 5.0, originalText: text)]
+            return [DubSegment(startTime: timeOffset, endTime: timeOffset + 5.0, originalText: text)]
         }
 
-        // Group word-level SFTranscriptionSegments into natural sentence/phrase chunks (~3-6s or pause > 0.7s)
         var grouped: [DubSegment] = []
         var currentWords: [String] = []
         var chunkStart: Double = sfSegments.first!.timestamp
@@ -175,11 +224,11 @@ final class TranscriptionService {
             let gap = seg.timestamp - prevEnd
             let elapsed = (seg.timestamp + seg.duration) - chunkStart
 
-            if !currentWords.isEmpty && (gap > 0.75 || elapsed > 6.0 || currentWords.count >= 14) {
+            if !currentWords.isEmpty && (gap > 0.65 || elapsed > 5.5 || currentWords.count >= 14) {
                 grouped.append(
                     DubSegment(
-                        startTime: chunkStart,
-                        endTime: max(chunkStart + 0.5, prevEnd),
+                        startTime: timeOffset + chunkStart,
+                        endTime: timeOffset + max(chunkStart + 0.5, prevEnd),
                         originalText: currentWords.joined(separator: " ")
                     )
                 )
@@ -194,8 +243,8 @@ final class TranscriptionService {
         if !currentWords.isEmpty {
             grouped.append(
                 DubSegment(
-                    startTime: chunkStart,
-                    endTime: max(chunkStart + 0.5, prevEnd),
+                    startTime: timeOffset + chunkStart,
+                    endTime: timeOffset + max(chunkStart + 0.5, prevEnd),
                     originalText: currentWords.joined(separator: " ")
                 )
             )

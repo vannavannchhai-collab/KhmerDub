@@ -25,15 +25,30 @@ final class KhmerTTSService {
 
         let chunks = splitTextIntoChunks(cleaned, maxLength: 170)
         if chunks.count == 1 {
-            return try await fetchTTSChunk(chunks[0])
+            return try await fetchTTSChunkWithRetry(chunks[0])
         }
 
         var chunkURLs: [URL] = []
         for chunk in chunks {
-            let url = try await fetchTTSChunk(chunk)
+            let url = try await fetchTTSChunkWithRetry(chunk)
             chunkURLs.append(url)
         }
         return try await mergeAudioChunks(chunkURLs)
+    }
+
+    private static func fetchTTSChunkWithRetry(_ text: String) async throws -> URL {
+        var lastError: Error?
+        for attempt in 0..<2 {
+            do {
+                return try await fetchTTSChunk(text)
+            } catch {
+                lastError = error
+                if attempt == 0 {
+                    try? await Task.sleep(nanoseconds: 450_000_000)
+                }
+            }
+        }
+        throw lastError ?? KhmerTTSError.downloadFailed("TTS retry failed")
     }
 
     private static func fetchTTSChunk(_ text: String) async throws -> URL {
@@ -104,7 +119,6 @@ final class KhmerTTSService {
 
         let words = text.split(separator: " ", omittingEmptySubsequences: true)
         if words.count <= 1 {
-            // Khmer often has no spaces; split by character count safely
             var start = text.startIndex
             while start < text.endIndex {
                 let end = text.index(start, offsetBy: maxLength, limitedBy: text.endIndex) ?? text.endIndex
